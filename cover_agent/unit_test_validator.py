@@ -40,6 +40,7 @@ class UnitTestValidator:
         project_root: str = "",
         logger: Optional[CustomLogger] = None,
         generate_log_files: bool = True,
+        max_fix_attempts: int = 1,
     ):
         """
         Initialize the UnitTestValidator class with the provided parameters.
@@ -91,6 +92,7 @@ class UnitTestValidator:
         self.agent_completion = agent_completion
         self.max_run_time_sec = max_run_time_sec
         self.generate_log_files = generate_log_files
+        self.max_fix_attempts = max_fix_attempts
 
         # Get the logger instance from CustomLogger
         self.logger = logger or CustomLogger.get_logger(__name__, generate_log_files=self.generate_log_files)
@@ -338,71 +340,61 @@ class UnitTestValidator:
     def validate_test(self, generated_test: dict):
         """
         Validate a generated test by inserting it into the test file, running the test, and checking for pass/fail.
-
-        Parameters:
-            generated_test (dict): The generated test to validate, containing test code and additional imports.
-            num_attempts (int, optional): The number of attempts to run the test. Defaults to 1.
-
-        Returns:
-            dict: A dictionary containing the status of the test validation, including pass/fail status, exit code, stderr, stdout, and the test details.
-
-        Steps:
-            0. Assume each generated test is a self-contained independent test.
-            1. Extract the test code and additional imports from the generated test.
-            2. Clean up the additional imports if necessary.
-            3. Determine the relevant line numbers for inserting tests and imports.
-            4. Adjust the indentation of the test code to match the required indentation.
-            5. Insert the test code and additional imports into the test file at the relevant lines.
-            6. Run the test using the Runner class.
-            7. Check the exit code to determine if the test passed or failed.
-            8. If the test failed, roll back the test file to its original content and log the failure.
-            9. If the test passed, check if the code coverage has increased using the CoverageProcessor class.
-            10. If the coverage has not increased, roll back the test file and log the failure.
-            11. If the coverage has increased, update the current coverage and log the success.
-            12. Handle any exceptions that occur during the validation process, log the errors, and roll back the test file if necessary.
-            13. Log additional details and error messages for failed tests, and optionally, use the Trace class for detailed logging if 'WANDB_API_KEY' is present in the environment variables.
+        If the test fails, it attempts to 'fix' the test via AI up to max_fix_attempts.
         """
         # Store original content of the test file
         with open(self.test_file_path, "r") as test_file:
             original_content = test_file.read()
 
-        try:
-            # Step 0: no pre-process.
-            # We asked the model that each generated test should be a self-contained independent test
-            test_code = generated_test.get("test_code", "").rstrip()
-            additional_imports = generated_test.get("new_imports_code", "").strip()
-            if additional_imports and additional_imports[0] == '"' and additional_imports[-1] == '"':
-                additional_imports = additional_imports.strip('"')
+        current_test_code = generated_test.get("test_code", "").rstrip()
+        additional_imports = generated_test.get("new_imports_code", "").strip()
+        
+        # Cleanup imports
+        if additional_imports and additional_imports[0] == '"' and additional_imports[-1] == '"':
+            additional_imports = additional_imports.strip('"')
+        if additional_imports and additional_imports == '""':
+            additional_imports = ""
 
-            # check if additional_imports only contains '"':
-            if additional_imports and additional_imports == '""':
-                additional_imports = ""
+        # Track fix history to avoid repeating same fixes
+        previous_test_codes = [current_test_code]
+        
+        # Retry Loop for Self-Healing
+        final_exit_code = -1
+        final_stderr = ""
+        final_stdout = ""
+        processed_test = ""
+        
+        # We loop at least once (original attempt) plus any fix attempts
+        attempts_range = range(self.max_fix_attempts + 1)
+        
+        for attempt in attempts_range:
+            # Restore file to original state before applying this iteration's candidate
+            with open(self.test_file_path, "w") as test_file:
+                test_file.write(original_content)
+                test_file.flush()
+
             relevant_line_number_to_insert_tests_after = self.relevant_line_number_to_insert_tests_after
             relevant_line_number_to_insert_imports_after = self.relevant_line_number_to_insert_imports_after
-
             needed_indent = self.test_headers_indentation
-            # remove initial indent of the test code, and insert the needed indent
-            test_code_indented = test_code
+
+            # --- INDENTATION LOGIC ---
+            test_code_indented = current_test_code
             if needed_indent:
-                initial_indent = len(test_code) - len(test_code.lstrip())
+                initial_indent = len(current_test_code) - len(current_test_code.lstrip())
                 delta_indent = int(needed_indent) - initial_indent
                 if delta_indent > 0:
-                    test_code_indented = "\n".join([delta_indent * " " + line for line in test_code.split("\n")])
+                    test_code_indented = "\n".join([delta_indent * " " + line for line in current_test_code.split("\n")])
             test_code_indented = "\n" + test_code_indented.strip("\n") + "\n"
-            exit_code = 0
+
+            # --- INSERTION LOGIC ---
             if test_code_indented and relevant_line_number_to_insert_tests_after:
-                # Step 1: Insert imports first, then insert the generated test code
                 additional_imports_lines = []
                 original_content_lines = original_content.split("\n")
 
-                # Build a deduplicated list of import lines
                 if additional_imports:
                     raw_import_lines = additional_imports.split("\n")
                     for line in raw_import_lines:
-                        # Only add if it's not already present (stripped match) in the file
-                        if line.strip() and all(
-                            line.strip() != existing.strip() for existing in original_content_lines
-                        ):
+                        if line.strip() and all(line.strip() != existing.strip() for existing in original_content_lines):
                             additional_imports_lines.append(line)
 
                 inserted_lines_count = 0
@@ -414,12 +406,10 @@ class UnitTestValidator:
                         + original_content_lines[relevant_line_number_to_insert_imports_after:]
                     )
 
-                # Offset the test insertion point by however many lines we just inserted
                 updated_test_insertion_point = relevant_line_number_to_insert_tests_after
                 if inserted_lines_count > 0:
                     updated_test_insertion_point += inserted_lines_count
 
-                # Now insert the test code at 'updated_test_insertion_point'
                 test_code_lines = test_code_indented.split("\n")
                 processed_test_lines = (
                     original_content_lines[:updated_test_insertion_point]
@@ -427,179 +417,261 @@ class UnitTestValidator:
                     + original_content_lines[updated_test_insertion_point:]
                 )
                 processed_test = "\n".join(processed_test_lines)
+                
+                # Write the candidate test file
                 with open(self.test_file_path, "w") as test_file:
                     test_file.write(processed_test)
                     test_file.flush()
 
-                # Step 2: Run the test using the Runner class
-                for i in range(self.num_attempts):
-                    self.logger.info(f'Running test with the following command: "{self.test_command}"')
-                    stdout, stderr, exit_code, time_of_test_command = Runner.run_command(
+                # --- RUNNER LOGIC ---
+                # Run the test command
+                for _ in range(self.num_attempts):
+                    self.logger.info(f'Running test (Attempt {attempt+1}/{self.max_fix_attempts+1}) with command: "{self.test_command}"')
+                    final_stdout, final_stderr, final_exit_code, time_of_test_command = Runner.run_command(
                         command=self.test_command,
                         cwd=self.test_command_dir,
                         max_run_time_sec=self.max_run_time_sec,
                     )
-                    if exit_code != 0:
-                        break
+                    if final_exit_code != 0:
+                        break # Break flakiness loop if failed
+                
+                if final_exit_code == 0:
+                    # Test passed! Break the fix loop
+                    break
+                else:
+                    # Test failed.
+                    self.logger.info(f"Test failed on attempt {attempt+1}.")
+                    
+                    # If we have attempts left, try to fix it
+                    if attempt < self.max_fix_attempts:
+                        self.logger.info("Attempting to auto-fix the test using AI...")
+                        try:
+                            # Check if test is just a stub (contains only 'pass' or minimal code)
+                            code_lines = [line.strip() for line in current_test_code.split('\n') if line.strip() and not line.strip().startswith('#')]
+                            # Filter out class/def declarations
+                            logic_lines = [line for line in code_lines if not line.startswith(('def ', 'class '))]
+                            
+                            is_stub = (len(logic_lines) <= 2 and any('pass' in line for line in logic_lines))
+                            
+                            if is_stub and attempt > 0:
+                                self.logger.warning("AI generated a test stub with no logic. Skipping further fixes.")
+                                break
+                            
+                            # Call AI to fix
+                            if hasattr(self.agent_completion, 'fix_test'):
+                                # Provide more context about what the test should accomplish
+                                test_behavior = generated_test.get("test_behavior", "")
+                                lines_to_cover = generated_test.get("lines_to_cover", "")
+                                
+                                enhanced_error_message = f"""
+                                Original Test Purpose: {test_behavior}
+                                Lines intended to cover: {lines_to_cover}
 
-                # Step 3: Check for pass/fail from the Runner object
-                if exit_code != 0:
-                    # Test failed, roll back the test file to its original content
-                    with open(self.test_file_path, "w") as test_file:
-                        test_file.write(original_content)
-                    self.logger.info(f"Skipping a generated test that failed")
-                    fail_details = {
-                        "status": "FAIL",
-                        "reason": "Test failed",
-                        "exit_code": exit_code,
-                        "stderr": stderr,
-                        "stdout": stdout,
-                        "test": generated_test,
-                        "language": self.language,
-                        "source_file": self.source_code,
-                        "original_test_file": original_content,
-                        "processed_test_file": processed_test,
-                    }
+                                Execution Error:
+                                Stdout: {final_stdout}
+                                Stderr: {final_stderr}
 
-                    error_message = self.extract_error_message(fail_details)
-                    if error_message:
-                        logging.error(f"Error message summary:\n{error_message}")
+                                IMPORTANT: Do NOT generate a test stub with just 'pass'. 
+                                Generate a complete, working test that actually tests the behavior described above and covers the specified lines.
+                                The test must include actual assertions and test logic.
+                                """
+                                
+                                fix_response, _, _, _ = self.agent_completion.fix_test(
+                                    source_file_name=os.path.relpath(self.source_file_path, self.project_root),
+                                    source_file=self.source_code,
+                                    test_code=current_test_code,
+                                    error_message=enhanced_error_message,
+                                    language=self.language,
+                                    test_file_name=os.path.relpath(self.test_file_path, self.project_root),
+                                )
+                                
+                                # Parse the YAML response
+                                try:
+                                    fix_dict = load_yaml(fix_response)
+                                    if isinstance(fix_dict, dict) and "test_code" in fix_dict:
+                                        new_test_code = fix_dict["test_code"]
+                                    else:
+                                        # Fallback: maybe raw code?
+                                        new_test_code = fix_response
+                                    
+                                    # Validate the fix is not identical to previous attempts
+                                    if new_test_code in previous_test_codes:
+                                        self.logger.warning("AI generated identical fix. Stopping fix attempts.")
+                                        break
+                                    
+                                    # Validate the fix is not a trivial stub
+                                    new_logic_lines = [line.strip() for line in new_test_code.split('\n') 
+                                                    if line.strip() and not line.strip().startswith('#') 
+                                                    and not line.strip().startswith(('def ', 'class '))]
+                                    
+                                    if len(new_logic_lines) <= 2 and any('pass' in line for line in new_logic_lines):
+                                        self.logger.warning("AI generated a trivial test stub. Stopping fix attempts.")
+                                        break
+                                    
+                                    previous_test_codes.append(new_test_code)
+                                    current_test_code = new_test_code
+                                    self.logger.info("Received potential fix from AI. Retrying validation...")
+                                    
+                                except Exception as parse_error:
+                                    self.logger.error(f"Error parsing fix response: {parse_error}")
+                                    break
+                            else:
+                                self.logger.warning("AgentCompletion does not have fix_test method. Cannot auto-fix.")
+                                break
+                        except Exception as e:
+                            self.logger.error(f"Error during auto-fix attempt: {e}")
+                            break
+                    else:
+                        self.logger.info("Max fix attempts reached. Marking test as failed.")
 
-                    self.failed_test_runs.append(
-                        {"code": generated_test, "error_message": error_message}
-                    )  # Append failure details to the list
+        # --- FINAL DECISION LOGIC (After Loop) ---
+        
+        # 1. Check if it still failed
+        if final_exit_code != 0:
+            # Test failed, roll back the test file to its original content
+            with open(self.test_file_path, "w") as test_file:
+                test_file.write(original_content)
+            self.logger.info(f"Skipping a generated test that failed after {len(previous_test_codes)} attempts")
+            
+            fail_details = {
+                "status": "FAIL",
+                "reason": "Test failed after auto-fix attempts",
+                "exit_code": final_exit_code,
+                "stderr": final_stderr,
+                "stdout": final_stdout,
+                "test": generated_test,
+                "language": self.language,
+                "source_file": self.source_code,
+                "original_test_file": original_content,
+                "processed_test_file": processed_test,
+                "fix_attempts": len(previous_test_codes) - 1,
+            }
 
-                    if "WANDB_API_KEY" in os.environ:
-                        fail_details["error_message"] = error_message
-                        root_span = Trace(
-                            name="fail_details_" + datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
-                            kind="llm",  # kind can be "llm", "chain", "agent" or "tool
-                            inputs={"test_code": fail_details["test"]},
-                            outputs=fail_details,
-                        )
-                        root_span.log(name="inference")
+            error_message = self.extract_error_message(fail_details)
+            if error_message:
+                logging.error(f"Error message summary:\n{error_message}")
 
-                    return fail_details
+            self.failed_test_runs.append(
+                {"code": generated_test, "error_message": error_message}
+            )
 
-                # If test passed, check for coverage increase
-                try:
-                    new_percentage_covered, new_coverage_percentages = self.post_process_coverage_report(
-                        time_of_test_command
-                    )
-
-                    if new_percentage_covered <= self.current_coverage:
-                        # Coverage has not increased, rollback the test by removing it from the test file
-                        with open(self.test_file_path, "w") as test_file:
-                            test_file.write(original_content)
-                            test_file.flush()
-                        self.logger.info("Test did not increase coverage. Rolling back.")
-                        fail_details = {
-                            "status": "FAIL",
-                            "reason": "Coverage did not increase. Maybe the test did run but did not increase coverage, or maybe the test execution was skipped due to some problem",
-                            "exit_code": exit_code,
-                            "stderr": stderr,
-                            "stdout": stdout,
-                            "test": generated_test,
-                            "language": self.language,
-                            "source_file": self.source_code,
-                            "original_test_file": original_content,
-                            "processed_test_file": processed_test,
-                        }
-                        self.failed_test_runs.append(
-                            {
-                                "code": fail_details["test"],
-                                "error_message": "Test did not increase code coverage",
-                            }
-                        )  # Append failure details to the list
-
-                        if "WANDB_API_KEY" in os.environ:
-                            root_span = Trace(
-                                name="fail_details_" + datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
-                                kind="llm",  # kind can be "llm", "chain", "agent" or "tool
-                                inputs={"test_code": fail_details["test"]},
-                                outputs=fail_details,
-                            )
-                            root_span.log(name="inference")
-
-                        return fail_details
-                except Exception as e:
-                    # Handle errors gracefully
-                    self.logger.error(f"Error during coverage verification: {e}")
-                    # roll back even in case of error
-                    with open(self.test_file_path, "w") as test_file:
-                        test_file.write(original_content)
-                        test_file.flush()
-
-                    fail_details = {
-                        "status": "FAIL",
-                        "reason": "Runtime error",
-                        "exit_code": exit_code,
-                        "stderr": stderr,
-                        "stdout": stdout,
-                        "test": generated_test,
-                        "language": self.language,
-                        "source_file": self.source_code,
-                        "original_test_file": original_content,
-                        "processed_test_file": processed_test,
-                    }
-                    self.failed_test_runs.append(
-                        {
-                            "code": fail_details["test"],
-                            "error_message": "Coverage verification error",
-                        }
-                    )  # Append failure details to the list
-                    return fail_details
-
-                # If we got here, everything passed and coverage increased - update current coverage and log success,
-                # and increase 'relevant_line_number_to_insert_tests_after' by the number of imports lines added
-                self.relevant_line_number_to_insert_tests_after += len(
-                    additional_imports_lines
-                )  # this is important, otherwise the next test will be inserted at the wrong line
-
-                for key in new_coverage_percentages:
-                    if (
-                        new_coverage_percentages[key] > self.last_coverage_percentages[key]
-                        and key == self.source_file_path.split("/")[-1]
-                    ):
-                        self.logger.info(
-                            f"Coverage for provided source file: {key} increased from {round(self.last_coverage_percentages[key] * 100, 2)} to {round(new_coverage_percentages[key] * 100, 2)}"
-                        )
-                    elif new_coverage_percentages[key] > self.last_coverage_percentages[key]:
-                        self.logger.info(
-                            f"Coverage for non-source file: {key} increased from {round(self.last_coverage_percentages[key] * 100, 2)} to {round(new_coverage_percentages[key] * 100, 2)}"
-                        )
-                self.current_coverage = new_percentage_covered
-                self.last_coverage_percentages = new_coverage_percentages.copy()
-
-                self.logger.info(
-                    f"Test passed and coverage increased. Current coverage: {round(new_percentage_covered * 100, 2)}%"
+            if "WANDB_API_KEY" in os.environ:
+                fail_details["error_message"] = error_message
+                root_span = Trace(
+                    name="fail_details_" + datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
+                    kind="llm",
+                    inputs={"test_code": fail_details["test"]},
+                    outputs=fail_details,
                 )
-                return {
-                    "status": "PASS",
-                    "reason": "",
-                    "exit_code": exit_code,
-                    "stderr": stderr,
-                    "stdout": stdout,
+                root_span.log(name="inference")
+
+            return fail_details
+
+        # 2. If test passed, check for coverage increase
+        try:
+            new_percentage_covered, new_coverage_percentages = self.post_process_coverage_report(
+                time_of_test_command
+            )
+
+            if new_percentage_covered <= self.current_coverage:
+                # Coverage has not increased, rollback
+                with open(self.test_file_path, "w") as test_file:
+                    test_file.write(original_content)
+                    test_file.flush()
+                self.logger.info("Test did not increase coverage. Rolling back.")
+                fail_details = {
+                    "status": "FAIL",
+                    "reason": "Coverage did not increase.",
+                    "exit_code": final_exit_code,
+                    "stderr": final_stderr,
+                    "stdout": final_stdout,
                     "test": generated_test,
                     "language": self.language,
                     "source_file": self.source_code,
                     "original_test_file": original_content,
                     "processed_test_file": processed_test,
                 }
+                self.failed_test_runs.append(
+                    {
+                        "code": fail_details["test"],
+                        "error_message": "Test did not increase code coverage",
+                    }
+                )
+
+                if "WANDB_API_KEY" in os.environ:
+                    root_span = Trace(
+                        name="fail_details_" + datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
+                        kind="llm",
+                        inputs={"test_code": fail_details["test"]},
+                        outputs=fail_details,
+                    )
+                    root_span.log(name="inference")
+
+                return fail_details
         except Exception as e:
-            self.logger.error(f"Error validating test: {e}")
-            return {
+            # Handle errors gracefully
+            self.logger.error(f"Error during coverage verification: {e}")
+            with open(self.test_file_path, "w") as test_file:
+                test_file.write(original_content)
+                test_file.flush()
+
+            fail_details = {
                 "status": "FAIL",
-                "reason": f"Error validating test: {e}",
-                "exit_code": None,
-                "stderr": str(e),
-                "stdout": "",
+                "reason": "Runtime error",
+                "exit_code": final_exit_code,
+                "stderr": final_stderr,
+                "stdout": final_stdout,
                 "test": generated_test,
                 "language": self.language,
                 "source_file": self.source_code,
                 "original_test_file": original_content,
-                "processed_test_file": "N/A",
+                "processed_test_file": processed_test,
             }
+            self.failed_test_runs.append(
+                {
+                    "code": fail_details["test"],
+                    "error_message": "Coverage verification error",
+                }
+            )
+            return fail_details
+
+        # 3. Everything passed
+        self.relevant_line_number_to_insert_tests_after += len(
+            additional_imports.split("\n") if additional_imports else []
+        )
+
+        for key in new_coverage_percentages:
+            if (
+                new_coverage_percentages[key] > self.last_coverage_percentages[key]
+                and key == self.source_file_path.split("/")[-1]
+            ):
+                self.logger.info(
+                    f"Coverage for provided source file: {key} increased from {round(self.last_coverage_percentages[key] * 100, 2)} to {round(new_coverage_percentages[key] * 100, 2)}"
+                )
+            elif new_coverage_percentages[key] > self.last_coverage_percentages[key]:
+                self.logger.info(
+                    f"Coverage for non-source file: {key} increased from {round(self.last_coverage_percentages[key] * 100, 2)} to {round(new_coverage_percentages[key] * 100, 2)}"
+                )
+        self.current_coverage = new_percentage_covered
+        self.last_coverage_percentages = new_coverage_percentages.copy()
+
+        self.logger.info(
+            f"Test passed and coverage increased after {len(previous_test_codes)} attempts. Current coverage: {round(new_percentage_covered * 100, 2)}%"
+        )
+        return {
+            "status": "PASS",
+            "reason": "",
+            "exit_code": final_exit_code,
+            "stderr": final_stderr,
+            "stdout": final_stdout,
+            "test": generated_test,
+            "language": self.language,
+            "source_file": self.source_code,
+            "original_test_file": original_content,
+            "processed_test_file": processed_test,
+            "fix_attempts": len(previous_test_codes) - 1,
+        }
+
 
     def to_dict(self):
         return {

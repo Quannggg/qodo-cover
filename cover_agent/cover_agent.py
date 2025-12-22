@@ -138,6 +138,7 @@ class CoverAgent:
             agent_completion=self.agent_completion,
             max_run_time_sec=self.config.max_run_time_sec,
             generate_log_files=self.generate_log_files,
+            max_fix_attempts=self.config.max_fix_attempts
         )
 
     def _initialize_ai_caller(self):

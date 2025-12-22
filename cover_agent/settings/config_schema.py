@@ -88,6 +88,7 @@ class CoverAgentConfig:
     look_for_oldest_unchanged_test_file: bool
     project_language: str
     test_command_original: Optional[str] = None
+    max_fix_attempts:int = 1
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace) -> "CoverAgentConfig":
@@ -130,6 +131,7 @@ class CoverAgentConfig:
             max_test_files_allowed_to_analyze=args.max_test_files_allowed_to_analyze,
             look_for_oldest_unchanged_test_file=args.look_for_oldest_unchanged_test_file,
             project_language=args.project_language,
+            max_fix_attempts = args.max_fix_attempts
         )
 
     @classmethod
@@ -176,6 +178,7 @@ class CoverAgentConfig:
             "max_test_files_allowed_to_analyze": default_config.get("max_test_files_allowed_to_analyze"),
             "look_for_oldest_unchanged_test_file": default_config.get("look_for_oldest_unchanged_test_file"),
             "project_language": default_config.get("project_language"),
+            "max_fix_attempts": default_config.get("max_fix_attempts")
         }
 
         # CLI overrides default settings

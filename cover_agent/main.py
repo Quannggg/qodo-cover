@@ -149,6 +149,14 @@ def parse_args(settings: Dynaconf) -> argparse.Namespace:
             "--suppress-log-files",
             dict(action="store_true", help="Suppress all generated log files (HTML, logs, DB files)."),
         ),
+        (
+            "--max-fix-attempts",
+            dict(
+                type=int,
+                default=1,
+                help="Maximum number of attempts to auto-fix a failing test before giving up. Default: 1.",
+            ),
+        ),
     ]
 
     for name, kwargs in arg_definitions:

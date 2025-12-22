@@ -128,6 +128,41 @@ class DefaultAgentCompletion(AgentCompletionABC):
         response, prompt_tokens, completion_tokens = self.caller.call_model(prompt)
         return response, prompt_tokens, completion_tokens, prompt["user"]
 
+    def fix_test(
+        self,
+        source_file_name: str,
+        source_file: str,
+        test_code: str,
+        error_message: str,
+        language: str,
+        test_file_name: str,
+    ) -> Tuple[str, int, int, str]:
+        """
+        Attempts to fix a failing test based on the error message using 'fix_test_prompt.toml'.
+        
+        Args:
+            source_file_name (str): Name of the source file.
+            source_file (str): Content of the source file.
+            test_code (str): The failing test code.
+            error_message (str): The stderr/stdout indicating the failure.
+            language (str): Programming language.
+            test_file_name (str): Name of the test file.
+
+        Returns:
+            Tuple[str, int, int, str]: (Fixed test code, input tokens, output tokens, prompt).
+        """
+        prompt = self._build_prompt(
+            file="fix_test_prompt", 
+            source_file_name=source_file_name,
+            source_file=source_file,
+            test_code=test_code,
+            error_message=error_message,
+            language=language,
+            test_file_name=test_file_name,
+        )
+        response, prompt_tokens, completion_tokens = self.caller.call_model(prompt)
+        return response, prompt_tokens, completion_tokens, prompt["user"]
+
     def analyze_test_failure(
         self,
         source_file_name: str,

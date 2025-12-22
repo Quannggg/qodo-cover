@@ -14,6 +14,7 @@ SETTINGS_FILES = [
     "analyze_test_against_context.toml",
     "adapt_test_command_for_a_single_test_via_ai.toml",
     "configuration.toml",
+    "fix_test_prompt.toml"
 ]
 
 
