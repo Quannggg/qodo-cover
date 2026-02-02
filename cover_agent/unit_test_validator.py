@@ -17,7 +17,11 @@ from cover_agent.settings.config_loader import get_settings
 from cover_agent.settings.config_schema import CoverageType
 from cover_agent.utils import load_yaml
 
-
+from cover_agent.validator_utils.import_utils import clean_imports
+from cover_agent.validator_utils.indentation_utils import prepare_test_code_with_indentation
+from cover_agent.validator_utils.insert_utils import insert_test_code
+from cover_agent.validator_utils.stub_utils import is_trivial_stub
+from cover_agent.validator_utils.validator_utils import validate_initialization_params
 class UnitTestValidator:
     """
     Validates and generates unit tests with coverage tracking.
@@ -84,8 +88,12 @@ class UnitTestValidator:
             ValueError: If parameters are out of valid range.
         """
         # Validate inputs first
-        self._validate_initialization_params(
-            source_file_path, desired_coverage, max_run_time_sec, num_attempts, max_fix_attempts
+        validate_initialization_params(
+            source_file_path = source_file_path,
+            desired_coverage = desired_coverage,
+            max_run_time_sec = max_run_time_sec, 
+            num_attempts = num_attempts, 
+            max_fix_attempts = max_fix_attempts
         )
         
         # Initialize core attributes
@@ -142,42 +150,6 @@ class UnitTestValidator:
             generate_log_files=self.generate_log_files,
         )
 
-    def _validate_initialization_params(
-        self,
-        source_file_path: str,
-        desired_coverage: int,
-        max_run_time_sec: int,
-        num_attempts: int,
-        max_fix_attempts: int
-    ) -> None:
-        """
-        Validate initialization parameters.
-        
-        Parameters:
-            source_file_path (str): Path to source file
-            desired_coverage (int): Desired coverage percentage
-            max_run_time_sec (int): Maximum runtime in seconds
-            num_attempts (int): Number of test generation attempts
-            max_fix_attempts (int): Maximum fix attempts
-            
-        Raises:
-            FileNotFoundError: If source file doesn't exist
-            ValueError: If parameters are out of valid range
-        """
-        if not os.path.exists(source_file_path):
-            raise FileNotFoundError(f"Source file not found: {source_file_path}")
-        
-        if not 0 <= desired_coverage <= 100:
-            raise ValueError(f"desired_coverage must be between 0 and 100, got {desired_coverage}")
-        
-        if max_run_time_sec <= 0:
-            raise ValueError(f"max_run_time_sec must be positive, got {max_run_time_sec}")
-        
-        if num_attempts <= 0:
-            raise ValueError(f"num_attempts must be positive, got {num_attempts}")
-            
-        if max_fix_attempts < 0:
-            raise ValueError(f"max_fix_attempts must be non-negative, got {max_fix_attempts}")
 
     def _configure_diff_coverage(self) -> None:
         """Configure diff coverage settings if enabled."""
@@ -430,7 +402,7 @@ class UnitTestValidator:
             original_content = test_file.read()
 
         current_test_code = generated_test.get("test_code", "").rstrip()
-        additional_imports = self._clean_imports(generated_test.get("new_imports_code", "").strip())
+        additional_imports = clean_imports(generated_test.get("new_imports_code", "").strip())
         
         # Track fix history to avoid repeating same fixes
         previous_test_codes = [current_test_code]
@@ -450,11 +422,18 @@ class UnitTestValidator:
             self._restore_test_file(original_content)
 
             # Prepare test code with proper indentation
-            test_code_indented = self._prepare_test_code_with_indentation(current_test_code)
+            test_code_indented = prepare_test_code_with_indentation(
+                needed_indent=self.test_headers_indentation,
+                test_code = current_test_code
+            )
             
             # Insert test code into file
-            processed_test = self._insert_test_code(
-                original_content, test_code_indented, additional_imports
+            processed_test = insert_test_code(
+                original_content = original_content,
+                test_code_indented = test_code_indented, 
+                additional_imports = additional_imports,
+                import_index = self.relevant_line_number_to_insert_imports_after,
+                test_index = self.relevant_line_number_to_insert_tests_after
             )
             
             if not processed_test:
@@ -513,104 +492,12 @@ class UnitTestValidator:
             time_of_test_command, additional_imports, previous_test_codes
         )
 
-    def _clean_imports(self, imports_str: str) -> str:
-        """
-        Clean import string by removing quotes and empty strings.
-        
-        Parameters:
-            imports_str (str): Raw imports string
-            
-        Returns:
-            str: Cleaned imports string
-        """
-        if imports_str and imports_str[0] == '"' and imports_str[-1] == '"':
-            imports_str = imports_str.strip('"')
-        if imports_str == '""':
-            imports_str = ""
-        return imports_str
-
     def _restore_test_file(self, original_content: str) -> None:
         """Restore test file to original content."""
         with open(self.test_file_path, "w") as test_file:
             test_file.write(original_content)
             test_file.flush()
 
-    def _prepare_test_code_with_indentation(self, test_code: str) -> str:
-        """
-        Prepare test code with proper indentation.
-        
-        Parameters:
-            test_code (str): Original test code
-            
-        Returns:
-            str: Test code with proper indentation
-        """
-        test_code_indented = test_code
-        needed_indent = self.test_headers_indentation
-        
-        if needed_indent:
-            initial_indent = len(test_code) - len(test_code.lstrip())
-            delta_indent = int(needed_indent) - initial_indent
-            if delta_indent > 0:
-                test_code_indented = "\n".join(
-                    [delta_indent * " " + line for line in test_code.split("\n")]
-                )
-        
-        return "\n" + test_code_indented.strip("\n") + "\n"
-
-    def _insert_test_code(
-        self, original_content: str, test_code_indented: str, additional_imports: str
-    ) -> str:
-        """
-        Insert test code and imports into original content.
-        
-        Parameters:
-            original_content (str): Original file content
-            test_code_indented (str): Test code with indentation
-            additional_imports (str): Import statements to add
-            
-        Returns:
-            str: Processed test file content
-        """
-        if not test_code_indented or not self.relevant_line_number_to_insert_tests_after:
-            return ""
-            
-        additional_imports_lines = []
-        original_content_lines = original_content.split("\n")
-
-        # Process imports
-        if additional_imports:
-            raw_import_lines = additional_imports.split("\n")
-            for line in raw_import_lines:
-                if line.strip() and all(
-                    line.strip() != existing.strip() for existing in original_content_lines
-                ):
-                    additional_imports_lines.append(line)
-
-        # Insert imports
-        inserted_lines_count = 0
-        if self.relevant_line_number_to_insert_imports_after and additional_imports_lines:
-            inserted_lines_count = len(additional_imports_lines)
-            original_content_lines = (
-                original_content_lines[:self.relevant_line_number_to_insert_imports_after]
-                + additional_imports_lines
-                + original_content_lines[self.relevant_line_number_to_insert_imports_after:]
-            )
-
-        # Adjust test insertion point
-        updated_test_insertion_point = self.relevant_line_number_to_insert_tests_after
-        if inserted_lines_count > 0:
-            updated_test_insertion_point += inserted_lines_count
-
-        # Insert test code
-        test_code_lines = test_code_indented.split("\n")
-        processed_test_lines = (
-            original_content_lines[:updated_test_insertion_point]
-            + test_code_lines
-            + original_content_lines[updated_test_insertion_point:]
-        )
-        
-        return "\n".join(processed_test_lines)
 
     def _run_test_with_retry(self, attempt: int) -> Tuple[str, str, int, float]:
         """
@@ -672,11 +559,6 @@ class UnitTestValidator:
 
         if attempt >= self.max_fix_attempts:
             self.logger.info("No fix attempts left for coverage improvement.")
-            return {"coverage_increased": False, "should_break": True}
-
-        # Try to fix for better coverage
-        if not hasattr(self.agent_completion, "fix_test"):
-            self.logger.warning("AgentCompletion does not have fix_test. Cannot improve coverage.")
             return {"coverage_increased": False, "should_break": True}
 
         new_test_code = self._fix_test_for_coverage(
@@ -742,7 +624,7 @@ class UnitTestValidator:
                 return None
 
             # Prevent trivial stubs
-            if self._is_trivial_stub(new_test_code):
+            if is_trivial_stub(new_test_code):
                 self.logger.warning("AI generated a trivial stub (coverage mode). Stopping fix attempts.")
                 return None
 
@@ -778,15 +660,11 @@ class UnitTestValidator:
         
         try:
             # Check if test is a stub
-            if self._is_trivial_stub(current_test_code) and attempt > 0:
+            if is_trivial_stub(current_test_code) and attempt > 0:
                 self.logger.warning("AI generated a test stub with no logic. Skipping further fixes.")
                 return {"should_break": True}
             
             # Call AI to fix
-            if not hasattr(self.agent_completion, 'fix_test'):
-                self.logger.warning("AgentCompletion does not have fix_test method. Cannot auto-fix.")
-                return {"should_break": True}
-
             new_test_code = self._call_ai_fix(
                 generated_test, current_test_code, final_stdout, final_stderr
             )
@@ -799,7 +677,7 @@ class UnitTestValidator:
                 self.logger.warning("AI generated identical fix. Stopping fix attempts.")
                 return {"should_break": True}
             
-            if self._is_trivial_stub(new_test_code):
+            if is_trivial_stub(new_test_code):
                 self.logger.warning("AI generated a trivial test stub. Stopping fix attempts.")
                 return {"should_break": True}
             
@@ -859,26 +737,6 @@ class UnitTestValidator:
             self.logger.error(f"Error parsing fix response: {parse_error}")
             return None
 
-    def _is_trivial_stub(self, test_code: str) -> bool:
-        """
-        Check if test code is a trivial stub.
-        
-        Parameters:
-            test_code (str): Test code to check
-            
-        Returns:
-            bool: True if code is a trivial stub
-        """
-        code_lines = [
-            line.strip() for line in test_code.split('\n') 
-            if line.strip() and not line.strip().startswith('#')
-        ]
-        logic_lines = [
-            line for line in code_lines 
-            if not line.startswith(('def ', 'class '))
-        ]
-        
-        return len(logic_lines) <= 2 and any('pass' in line for line in logic_lines)
 
     def _handle_test_failure(
         self,
